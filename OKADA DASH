@@ -1,0 +1,643 @@
+"""
+Okada Rush - Weekend Lab (Python, Level 200)
+Name: | Index No:
+"""
+
+import random
+import os
+import math
+import struct
+import tempfile
+import wave
+import tkinter as tk
+from tkinter import simpledialog
+import winsound
+
+CELL = 40              # size of one square in pixels
+LANES = 5              # wider traffic lanes for a less crowded road
+ROWS = 15              # squares down the road
+WIDTH = 360             # keep the road wide for the five traffic lanes
+HEIGHT = CELL * ROWS   # 600 pixels
+PLAYER_ROW = ROWS - 1  # the okada always rides on the bottom row
+START_SPEED = 220      # milliseconds between ticks (smaller = faster)
+SPAWN_EVERY = 5        # fewer cars enter the road
+START_LIVES = 3
+HIGH_SCORE_FILE = "okada_highscore.txt"
+LEADERBOARD_FILE = "okada_leaderboard.txt"
+MUSIC_FILE = os.path.join(tempfile.gettempdir(), "okada_rush_theme.wav")
+POTHOLE_LIFETIME = 3500
+
+CAR_COLOURS = ["#fbc02d", "#e53935", "#1e88e5", "#8e24aa", "#fb8c00", "#00897b", "#f5f5f5", "#6d4c41", "#d81b60"]
+KEYS = {"left": -1, "a": -1, "right": 1, "d": 1}
+
+
+# ---------------- Logic functions (no GUI code here) ----------------
+
+def move_down(items):
+    """Return a new list with every (lane, row) moved one row down."""
+    return [(lane, row + 1) for lane, row in items]
+
+
+def on_road(items):
+    """Keep only the items that are still on the road."""
+    return [(lane, row) for lane, row in items if row < ROWS]
+
+
+def clamp_lane(lane):
+    """Keep a lane number between 0 and LANES - 1."""
+    return max(0, min(LANES - 1, lane))
+
+
+def spawn_cars(count):
+    """Return `count` new cars in different random lanes on row 0."""
+    lanes = random.sample(range(LANES), count)
+    return [(lane, 0) for lane in lanes]
+
+
+def cars_per_spawn(level):
+    """1 car per spawn at levels 1-2, 2 cars from level 3, 3 cars from level 6."""
+    if level >= 6:
+        return 3
+    if level >= 3:
+        return 2
+    return 1
+
+
+def level_for(score):
+    """Level goes up every 10 points."""
+    return score // 10 + 1
+
+
+def speed_for(level):
+    """Each level gets 10 ms faster, with a gentler 110 ms minimum."""
+    return max(110, START_SPEED - (level - 1) * 10)
+
+
+def load_high_score():
+    """Read the saved high score, or 0 if there is none yet."""
+    try:
+        with open(HIGH_SCORE_FILE, "0") as file:
+            return int(file.read().strip())
+    except (FileNotFoundError, ValueError):
+        return 0
+
+
+def save_high_score(score):
+    """Write the new high score to the file."""
+    with open(HIGH_SCORE_FILE, "w") as file:
+        file.write(str(score))
+
+
+def load_leaderboard():
+    """Read and return the five best saved name and score pairs."""
+    entries = []
+    try:
+        with open(LEADERBOARD_FILE, "r", encoding="utf-8") as file:
+            for line in file:
+                try:
+                    name, points = line.rstrip("\n").rsplit("|", 1)
+                    entries.append((name, int(points)))
+                except ValueError:
+                    continue
+    except FileNotFoundError:
+        pass
+    return sorted(entries, key=lambda entry: entry[1], reverse=True)[:5]
+
+
+def save_leaderboard(entries):
+    """Save only the five highest scores."""
+    with open(LEADERBOARD_FILE, "w", encoding="utf-8") as file:
+        for name, points in entries[:5]:
+            file.write(f"{name.replace('|', ' ')}|{points}\n")
+
+
+# ---------------- Game state ----------------
+
+player_lane = LANES // 2
+cars = []
+coins = []
+potholes = []
+score = 0
+level = 1
+lives = START_LIVES
+tick = 0
+high_score = load_high_score()
+running = False
+paused = False
+loop_id = None
+# Challenge: Safe after a crash
+invincible = False
+music_enabled = True
+nitro_active = False
+nitro_used = False
+nitro_timer_id = None
+
+
+# ---------------- GUI event handlers ----------------
+
+def lane_x(lane):
+    """Return the left edge of a centered vehicle in a wider traffic lane."""
+    lane_width = (WIDTH - 32) / LANES
+    return round(16 + lane * lane_width + (lane_width - CELL) / 2)
+
+
+def draw_road():
+    """Draw a textured road with grassy verges and painted lane markings."""
+    canvas.delete("road")
+    night = level >= 4
+    grass = "#173a32" if night else "#315b3b"
+    asphalt = "#252f39" if night else "#343a40"
+    canvas.configure(bg=grass)
+    canvas.create_rectangle(12, 0, WIDTH - 12, HEIGHT, fill=asphalt,
+                            outline="", tags="road")
+
+    # Small fixed grass flecks add depth without flickering between frames.
+    for i in range(54):
+        y = (i * 53) % HEIGHT
+        left_x = 2 + (i * 7) % 9
+        right_x = WIDTH - 11 + (i * 5) % 8
+        fleck = "#426647" if i % 2 else "#244b39"
+        canvas.create_oval(left_x, y, left_x + 2, y + 3,
+                           fill=fleck, outline="", tags="road")
+        canvas.create_oval(right_x, y + 17, right_x + 2, y + 20,
+                           fill=fleck, outline="", tags="road")
+
+    # Fine asphalt grain, with a repeatable pattern so it stays still.
+    grain_colours = ("#39414a", "#2b343d", "#303942")
+    for i in range(110):
+        x = 22 + (i * 71) % (WIDTH - 44)
+        y = (i * 97) % HEIGHT
+        size = 1 if i % 3 else 2
+        canvas.create_oval(x, y, x + size, y + size,
+                           fill=grain_colours[i % len(grain_colours)],
+                           outline="", tags="road")
+
+    # Concrete road edges and short reflective shoulder blocks.
+    canvas.create_line(16, 0, 16, HEIGHT, fill="#e8e6d7", width=2, tags="road")
+    canvas.create_line(WIDTH - 16, 0, WIDTH - 16, HEIGHT,
+                       fill="#e8e6d7", width=2, tags="road")
+    for y in range(0, HEIGHT, 42):
+        canvas.create_rectangle(5, y, 10, y + 17, fill="#e8e6d7",
+                                outline="", tags="road")
+        canvas.create_rectangle(WIDTH - 10, y, WIDTH - 5, y + 17,
+                                fill="#e8e6d7", outline="", tags="road")
+
+    # Dashed white lane dividers.
+    for lane in range(1, LANES):
+        x = round(16 + lane * ((WIDTH - 32) / LANES))
+        for y in range(-20, HEIGHT, 48):
+            canvas.create_line(x, y, x, y + 24, fill="#d5d7d6",
+                               width=2, tags="road")
+
+
+def update_labels():
+    score_label.config(text=f"Score: {score}   Level: {level}   Best: {high_score}")
+    lives_label.config(text="♥ " * lives)
+
+
+def award_points(points):
+    """Apply the nitro multiplier and reset nitro when a new level begins."""
+    global score, level, nitro_used
+    score += points * (2 if nitro_active else 1)
+    next_level = level_for(score)
+    if next_level > level:
+        level = next_level
+        nitro_used = False
+
+
+def game_tick_delay():
+    return max(45, speed_for(level) // 2) if nitro_active else speed_for(level)
+
+
+def use_nitro(event=None):
+    """Give a three-second speed and double-points boost once per level."""
+    global nitro_active, nitro_used, nitro_timer_id, loop_id
+    if not running or paused or nitro_used or nitro_active:
+        return
+    nitro_active = True
+    nitro_used = True
+    nitro_timer_id = root.after(3000, end_nitro)
+    if loop_id is not None:
+        root.after_cancel(loop_id)
+    loop_id = root.after(game_tick_delay(), game_loop)
+    update_labels()
+
+
+def end_nitro():
+    global nitro_active, nitro_timer_id, loop_id
+    nitro_active = False
+    nitro_timer_id = None
+    if running and not paused:
+        if loop_id is not None:
+            root.after_cancel(loop_id)
+        loop_id = root.after(game_tick_delay(), game_loop)
+    update_labels()
+
+
+def sound_horn(event=None):
+    if running and not paused:
+        winsound.Beep(520, 120)
+        winsound.Beep(420, 140)
+
+
+def remove_pothole(pothole):
+    if pothole in potholes:
+        potholes.remove(pothole)
+        if running and not paused:
+            draw()
+
+
+def spawn_pothole():
+    open_spaces = [
+        (lane, row)
+        for lane in range(LANES)
+        for row in range(2, PLAYER_ROW - 1)
+        if (lane, row) not in cars
+        and (lane, row) not in coins
+        and (lane, row) not in potholes
+        and (lane, row) != (player_lane, PLAYER_ROW)
+    ]
+    if open_spaces:
+        pothole = random.choice(open_spaces)
+        potholes.append(pothole)
+        root.after(POTHOLE_LIFETIME, lambda p=pothole: remove_pothole(p))
+
+
+def start_music():
+    """Create and play the original looping tune without extra files."""
+    if music_enabled:
+        if not os.path.exists(MUSIC_FILE):
+            create_music_file()
+        winsound.PlaySound(
+            MUSIC_FILE,
+            winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_LOOP
+        )
+
+
+def create_music_file():
+    """Build a short upbeat game tune in the temporary folder."""
+    sample_rate = 22050
+    bpm = 110
+    step_samples = round(sample_rate * 30 / bpm)
+    melody = [76, None, 79, 81, 83, None, 81, 79,
+              76, None, 79, 81, 83, None, 86, 83,
+              81, None, 79, 76, 79, None, 81, 79,
+              76, None, 71, 76, 79, None, 76, None]
+    bass_notes = [40, 36, 43, 38]
+    pcm = bytearray()
+
+    for sample_index in range(step_samples * len(melody)):
+        step = sample_index // step_samples
+        local_time = (sample_index % step_samples) / sample_rate
+        value = 0.0
+
+        note = melody[step]
+        if note is not None:
+            frequency = 440 * (2 ** ((note - 69) / 12))
+            phase = 2 * math.pi * frequency * local_time
+            envelope = min(1.0, local_time / 0.008) * math.exp(-local_time * 3.8)
+            value += 0.28 * envelope * (math.sin(phase) + 0.22 * math.sin(2 * phase))
+
+        if step % 2 == 0:
+            bass_time = (sample_index % (step_samples * 2)) / sample_rate
+            bass_frequency = 440 * (2 ** ((bass_notes[step // 8] - 69) / 12))
+            bass_wave = (2 / math.pi) * math.asin(
+                math.sin(2 * math.pi * bass_frequency * bass_time)
+            )
+            value += 0.22 * math.exp(-bass_time * 3) * bass_wave
+
+        if step % 8 in (0, 4):
+            value += 0.25 * math.exp(-local_time * 18) * math.sin(
+                2 * math.pi * (90 - 35 * local_time) * local_time
+            )
+        elif step % 8 == 6:
+            value += 0.06 * math.exp(-local_time * 24) * math.sin(
+                2 * math.pi * 170 * local_time * (1 + sample_index % 7)
+            )
+
+        value = max(-0.92, min(0.92, value))
+        pcm.extend(struct.pack("<h", round(value * 32767)))
+
+    with wave.open(MUSIC_FILE, "wb") as tune:
+        tune.setnchannels(1)
+        tune.setsampwidth(2)
+        tune.setframerate(sample_rate)
+        tune.writeframes(pcm)
+
+
+def stop_music():
+    winsound.PlaySound(None, 0)
+
+
+def toggle_music(event=None):
+    global music_enabled
+    music_enabled = not music_enabled
+    if running and not paused:
+        if music_enabled:
+            start_music()
+        else:
+            stop_music()
+
+
+def draw():
+    """Clear the old pieces, then draw cars, coins and the okada."""
+    canvas.delete("piece", "message")
+    draw_road()
+
+    for lane, row in potholes:
+        x, y = lane_x(lane), row * CELL
+        canvas.create_oval(x + 7, y + 10, x + 33, y + 30,
+                           fill="#70767b", outline="#c2c7ca", width=2, tags="piece")
+        canvas.create_line(x + 15, y + 14, x + 20, y + 20, x + 16, y + 25,
+                           fill="#3e4448", width=2, tags="piece")
+        canvas.create_line(x + 20, y + 20, x + 27, y + 15,
+                           fill="#3e4448", width=2, tags="piece")
+
+    for lane, row in coins:
+        x, y = lane_x(lane), row * CELL
+        canvas.create_oval(x + 13, y + 13, x + 27, y + 27,
+                           fill="#ffd600", outline="#ff8f00", width=1, tags="piece")
+
+    for lane, row in cars:
+        x, y = lane_x(lane), row * CELL
+        colour = CAR_COLOURS[lane % len(CAR_COLOURS)]
+        # Top-down car body, wheels, windows and front bumper.
+        canvas.create_oval(x + 6, y + 3, x + CELL - 6, y + CELL - 1,
+                           fill="#171b20", outline="", tags="piece")
+        canvas.create_rectangle(x + 5, y + 4, x + 8, y + 13,
+                                fill="#111519", outline="", tags="piece")
+        canvas.create_rectangle(x + CELL - 8, y + 4, x + CELL - 5, y + 13,
+                                fill="#111519", outline="", tags="piece")
+        canvas.create_rectangle(x + 5, y + 26, x + 8, y + 35,
+                                fill="#111519", outline="", tags="piece")
+        canvas.create_rectangle(x + CELL - 8, y + 26, x + CELL - 5, y + 35,
+                                fill="#111519", outline="", tags="piece")
+        canvas.create_rectangle(x + 8, y + 2, x + CELL - 8, y + CELL - 3,
+                                fill=colour, outline="#171b20", width=1, tags="piece")
+        canvas.create_rectangle(x + 11, y + 8, x + CELL - 11, y + 17,
+                                fill="#a9c5cf", outline="#263238", width=1, tags="piece")
+        canvas.create_rectangle(x + 11, y + 20, x + CELL - 11, y + 28,
+                                fill="#24333b", outline="", tags="piece")
+        canvas.create_line(x + 11, y + 5, x + CELL - 11, y + 5,
+                           fill="#ffffff", width=1, tags="piece")
+        canvas.create_rectangle(x + 9, y + 1, x + 13, y + 4,
+                                fill="#fff2a6", outline="", tags="piece")
+        canvas.create_rectangle(x + CELL - 13, y + 1, x + CELL - 9, y + 4,
+                                fill="#fff2a6", outline="", tags="piece")
+        # Challenge: Night drive
+        if level >= 4:
+            canvas.create_oval(x + 8, y + 29, x + 14, y + 35,
+                               fill="#ffeb3b", outline="", tags="piece")
+            canvas.create_oval(x + CELL - 14, y + 29, x + CELL - 8, y + 35,
+                               fill="#ffeb3b", outline="", tags="piece")
+
+    # Keep the okada visible while the player is temporarily invincible.
+    x, y = lane_x(player_lane), PLAYER_ROW * CELL
+    canvas.create_oval(x + 16, y + 1, x + 24, y + 12,
+                       fill="#101417", outline="#879197", width=1, tags="piece")
+    canvas.create_oval(x + 16, y + 28, x + 24, y + 39,
+                       fill="#101417", outline="#879197", width=1, tags="piece")
+    canvas.create_polygon(x + 20, y + 5, x + 27, y + 16, x + 24, y + 31,
+                         x + 20, y + 36, x + 16, y + 31, x + 13, y + 16,
+                         fill="#24a148", outline="#a5d6a7", width=1, tags="piece")
+    canvas.create_rectangle(x + 17, y + 22, x + 23, y + 30,
+                            fill="#17251d", outline="", tags="piece")
+    canvas.create_oval(x + 15, y + 11, x + 25, y + 21,
+                       fill="#f2bd67", outline="#fff0ca", width=1, tags="piece")
+    canvas.create_oval(x + 16, y + 8, x + 24, y + 16,
+                       fill="#f4d35e", outline="#fff2a6", width=1, tags="piece")
+
+    update_labels()
+
+
+def show_message(title, subtitle):
+    canvas.create_rectangle(10, HEIGHT // 2 - 55, WIDTH - 10, HEIGHT // 2 + 45,
+                            fill="#000000", outline="", stipple="gray50", tags="message")
+    canvas.create_text(WIDTH // 2, HEIGHT // 2 - 20, text=title, fill="white",
+                       font=("Segoe UI", 20, "bold"), tags="message")
+    canvas.create_text(WIDTH // 2, HEIGHT // 2 + 15, text=subtitle, fill="#bbbbbb",
+                       font=("Segoe UI", 10), tags="message")
+
+
+def show_leaderboard(title, subtitle, entries):
+    canvas.create_rectangle(22, HEIGHT // 2 - 150, WIDTH - 22, HEIGHT // 2 + 150,
+                            fill="#07131d", outline="#ffd166", width=2, tags="message")
+    canvas.create_text(WIDTH // 2, HEIGHT // 2 - 118, text=title, fill="#ffd166",
+                       font=("Segoe UI", 18, "bold"), tags="message")
+    canvas.create_text(WIDTH // 2, HEIGHT // 2 - 88, text=subtitle, fill="white",
+                       font=("Segoe UI", 9), tags="message")
+    canvas.create_text(WIDTH // 2, HEIGHT // 2 - 52, text="TOP 5 SCORES",
+                       fill="#76e4c2", font=("Segoe UI", 12, "bold"), tags="message")
+    if not entries:
+        canvas.create_text(WIDTH // 2, HEIGHT // 2, text="No scores yet",
+                           fill="#cbd5dd", font=("Consolas", 11), tags="message")
+    for place, (name, points) in enumerate(entries[:5], start=1):
+        canvas.create_text(WIDTH // 2, HEIGHT // 2 - 25 + place * 25,
+                           text=f"{place}. {name[:16]}   {points}",
+                           fill="#f4f7fb", font=("Consolas", 11), tags="message")
+    canvas.create_text(WIDTH // 2, HEIGHT // 2 + 126, text="Space = play again",
+                       fill="#9db5c7", font=("Segoe UI", 9), tags="message")
+
+
+def start_game(event=None):
+    global player_lane, cars, coins, potholes, score, level, lives, tick
+    global running, paused, loop_id, invincible, nitro_active, nitro_used, nitro_timer_id
+    if loop_id is not None:
+        root.after_cancel(loop_id)
+    if nitro_timer_id is not None:
+        root.after_cancel(nitro_timer_id)
+    player_lane = LANES // 2
+    cars = []
+    coins = []
+    potholes = []
+    score = 0
+    level = 1
+    lives = START_LIVES
+    tick = 0
+    running = True
+    paused = False
+    invincible = False
+    nitro_active = False
+    nitro_used = False
+    nitro_timer_id = None
+    draw()
+    start_music()
+    loop_id = root.after(game_tick_delay(), game_loop)
+
+
+def check_hits():
+    """Handle the okada touching a car or a coin. Returns False if the game ended."""
+    global coins, cars, score, level
+    me = (player_lane, PLAYER_ROW)
+
+    if me in potholes:
+        potholes.remove(me)
+        return lose_life()
+
+    if me in coins:
+        coins.remove(me)
+        winsound.Beep(900, 60)
+        award_points(3)
+
+    # Challenge: Safe after a crash
+    if me in cars and not invincible:
+        cars.remove(me)
+        return lose_life()
+
+    return True
+
+
+def game_loop():
+    """One tick: move, remove, score, spawn, check hits, draw, schedule."""
+    global cars, coins, score, level, tick, loop_id
+    tick += 1
+
+    moved = move_down(cars)
+    cars = on_road(moved)
+    award_points(len(moved) - len(cars))
+
+    coins = on_road(move_down(coins))
+
+    if tick % SPAWN_EVERY == 0:
+        new_cars = spawn_cars(cars_per_spawn(level))
+        cars.extend(new_cars)
+        if random.random() < 0.25:
+            free_lanes = [lane for lane in range(LANES)
+                          if (lane, 0) not in new_cars]
+            coins.append((random.choice(free_lanes), 0))
+
+    if tick % 15 == 0 and random.random() < 0.45:
+        spawn_pothole()
+
+    if not check_hits():
+        return
+
+    draw()
+    loop_id = root.after(game_tick_delay(), game_loop)
+
+
+def lose_life():
+    """Take a life. Returns False if that was the last one."""
+    global lives, invincible
+    lives -= 1
+    winsound.Beep(190, 220)
+    canvas.configure(bg="#b71c1c")
+    root.after(120, lambda: canvas.configure(bg="#2b2b2b"))
+    if lives <= 0:
+        game_over()
+        return False
+    # Challenge: Safe after a crash
+    invincible = True
+    root.after(1500, lambda: set_invincible(False))
+    return True
+
+
+# Challenge: Safe after a crash
+def set_invincible(value):
+    global invincible
+    invincible = value
+    if running and not paused:
+        draw()
+
+
+def on_key(event):
+    """Move the okada one lane left or right."""
+    global player_lane
+    step = KEYS.get(event.keysym.lower())
+    if step is None or not running or paused:
+        return
+
+    player_lane = clamp_lane(player_lane + step)
+    if check_hits():
+        draw()
+
+
+def on_space(event=None):
+    if not running:
+        start_game()
+
+
+def toggle_pause(event=None):
+    global paused, loop_id
+    if not running:
+        return
+    paused = not paused
+    if paused:
+        root.after_cancel(loop_id)
+        stop_music()
+        show_message("PAUSED", "Press P to continue")
+    else:
+        canvas.delete("message")
+        start_music()
+        loop_id = root.after(game_tick_delay(), game_loop)
+
+
+def game_over():
+    global running, high_score, nitro_active, nitro_timer_id
+    running = False
+    nitro_active = False
+    stop_music()
+    if loop_id is not None:
+        root.after_cancel(loop_id)
+    if nitro_timer_id is not None:
+        root.after_cancel(nitro_timer_id)
+        nitro_timer_id = None
+
+    draw()
+    if score > high_score:
+        high_score = score
+        save_high_score(high_score)
+        title = "NEW HIGH SCORE!"
+    else:
+        title = "GAME OVER"
+
+    name = simpledialog.askstring("Okada Rush", "Enter your name for the Top 5:", parent=root)
+    name = (name or "Player").strip()[:16] or "Player"
+    entries = load_leaderboard()
+    entries.append((name, score))
+    entries.sort(key=lambda entry: entry[1], reverse=True)
+    entries = entries[:5]
+    save_leaderboard(entries)
+    show_leaderboard(title, f"{name}, your score: {score}", entries)
+    update_labels()
+
+
+# ---------------- Build the window ----------------
+
+root = tk.Tk()
+root.title("Okada Rush")
+root.resizable(False, False)
+root.configure(bg="#0d1b2a")
+
+tk.Label(root, text="Okada Rush", font=("Segoe UI", 22, "bold"),
+         fg="#ffd600", bg="#0d1b2a").pack(pady=(10, 0))
+
+hud = tk.Frame(root, bg="#0d1b2a")
+hud.pack(pady=(0, 8))
+score_label = tk.Label(hud, text="", font=("Consolas", 11, "bold"), fg="white", bg="#0d1b2a")
+score_label.pack(side=tk.LEFT, padx=(0, 10))
+lives_label = tk.Label(hud, text="", font=("Segoe UI Symbol", 15, "bold"),
+                       fg="#ff334f", bg="#0d1b2a")
+lives_label.pack(side=tk.LEFT)
+
+canvas = tk.Canvas(root, width=WIDTH, height=HEIGHT, bg="#2b2b2b", highlightthickness=0)
+canvas.pack(padx=15)
+
+tk.Label(root, text="A/D move   P pause   N nitro   H horn   M music   Space start",
+         fg="#90a4ae", bg="#0d1b2a").pack(pady=8)
+
+root.bind("<Key>", on_key)
+root.bind("<space>", on_space)
+root.bind("p", toggle_pause)
+root.bind("P", toggle_pause)
+root.bind("m", toggle_music)
+root.bind("M", toggle_music)
+root.bind("n", use_nitro)
+root.bind("N", use_nitro)
+root.bind("h", sound_horn)
+root.bind("H", sound_horn)
+
+draw_road()
+update_labels()
+show_message("Okada Rush", "Press Space to start")
+root.mainloop()
